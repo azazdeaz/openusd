@@ -120,8 +120,16 @@ impl<'w, W: Write + Seek> Packer<'w, W> {
                     } else {
                         name
                     };
+                    // A token list is `TfTokenVector` or `VtArray<TfToken>`
+                    // depending on *which field holds it*, and only the field
+                    // name distinguishes them — see [`write_token_vector`].
+                    let rep = match &value {
+                        Value::TokenVec(v) if is_token_vector_field(&token) => {
+                            self.write_token_vector(v)?
+                        }
+                        _ => self.write_value(&value)?,
+                    };
                     let token_idx = self.tokens.intern(token);
-                    let rep = self.write_value(&value)?;
                     let field_idx = self.fields.intern((token_idx, rep.0));
                     self.fieldsets.push(Some(field_idx));
                 }
@@ -567,7 +575,7 @@ impl<'w, W: Write + Seek> Packer<'w, W> {
             // Strings stored in their own arrays (StringVec also via token lookup).
             Value::StringVec(v) => self.write_string_vec(Type::String, v),
             Value::AssetPathVec(v) => self.write_string_vec(Type::AssetPath, v),
-            Value::TokenVec(v) => self.write_token_vec(Type::Token, v),
+            Value::TokenVec(v) => self.write_token_array(v),
 
             // Complex heap types.
             Value::Dictionary(d) => self.write_dictionary(d),
@@ -788,17 +796,50 @@ impl<'w, W: Write + Seek> Packer<'w, W> {
         Ok(rep_heap(ty, off, true))
     }
 
-    fn write_token_vec(&mut self, ty: Type, v: &[tf::Token]) -> Result<ValueRep> {
+    /// Writes a token list as `VtArray<TfToken>` — the type behind every
+    /// `token[]` attribute, and so the right default for a [`Value::TokenVec`].
+    fn write_token_array(&mut self, v: &[tf::Token]) -> Result<ValueRep> {
+        let off = self.write_token_indices(v)?;
+        Ok(rep_heap(Type::Token, off, true))
+    }
+
+    /// Writes a token list as `TfTokenVector` — `Type::TokenVector`, *not* an
+    /// array of `Type::Token`.
+    ///
+    /// The two encode identical bytes (`count`, then one token index each) and
+    /// differ only in the type tag, but they are different USD value types and
+    /// nothing in the payload says which one is meant: the *field* does. Sdf
+    /// declares the namespace-children and ordering fields as `TfTokenVector`
+    /// ([`is_token_vector_field`]), and everything else holding tokens — a
+    /// `token[]` attribute's value — as `VtArray<TfToken>`.
+    ///
+    /// Getting either direction wrong produces a file this crate reads back
+    /// perfectly, because its own reader accepts both, and that Pixar USD
+    /// mishandles:
+    ///
+    /// - array where a vector belongs: `_ValidateSpecChildren` rejects the
+    ///   layer outright — "Invalid children found in primChildren field".
+    /// - vector where an array belongs: **silent**. The value survives, and
+    ///   reads back correctly through an untyped `VtValue`, but a typed
+    ///   `Get(VtTokenArray*)` fails to cast. For `xformOpOrder` that means
+    ///   `UsdGeomXformable::GetOrderedXformOps()` returns empty and every
+    ///   xformable computes to the identity — a whole scene collapsed onto the
+    ///   origin, with the transforms plainly visible in the file.
+    fn write_token_vector(&mut self, v: &[tf::Token]) -> Result<ValueRep> {
+        let off = self.write_token_indices(v)?;
+        Ok(rep_heap(Type::TokenVector, off, false))
+    }
+
+    /// The payload both token encodings share: a count, then one interned
+    /// token index per element. Returns the offset it was written at.
+    fn write_token_indices(&mut self, v: &[tf::Token]) -> Result<u64> {
         let off = self.pos()?;
-        // Token arrays: just write the indices (no inner count for the
-        // Type::Token array path — reader does `unpack_array_len` then
-        // `read_vec::<u32>(count)`).
         self.write_count(v.len() as u64)?;
         for t in v {
             let idx = self.tokens.intern(t.to_string());
             self.write_pod(&idx)?;
         }
-        Ok(rep_heap(ty, off, true))
+        Ok(off)
     }
 
     fn write_string_vec<S: AsRef<str>>(&mut self, ty: Type, v: &[S]) -> Result<ValueRep> {
@@ -1078,6 +1119,33 @@ fn rep_inline(ty: Type, payload: u64) -> ValueRep {
     ValueRep(ty_bits | inlined | (payload & ((1 << 48) - 1)))
 }
 
+/// Whether the Sdf field `name` holds a `TfTokenVector` rather than a
+/// `VtArray<TfToken>`.
+///
+/// These are the namespace-children and ordering fields — layer bookkeeping,
+/// not authored values. Everything else that carries tokens is an attribute
+/// value and takes the array form; see [`Packer::write_token_vector`] for what
+/// each mistake costs.
+///
+/// `name` is the *crate* field name, so property children arrive already
+/// mapped to `properties`. The path-valued children keys (connections,
+/// relationship targets, mappers) are absent because they arrive as
+/// [`Value::PathVec`] and never reach this decision.
+fn is_token_vector_field(name: &str) -> bool {
+    use crate::sdf::{ChildrenKey, FieldKey};
+    [
+        ChildrenKey::PrimChildren.as_str(),
+        super::CRATE_PROPERTY_CHILDREN,
+        ChildrenKey::VariantChildren.as_str(),
+        ChildrenKey::VariantSetChildren.as_str(),
+        ChildrenKey::MapperArgChildren.as_str(),
+        ChildrenKey::ExpressionChildren.as_str(),
+        FieldKey::PrimOrder.as_str(),
+        FieldKey::PropertyOrder.as_str(),
+    ]
+    .contains(&name)
+}
+
 fn rep_heap(ty: Type, offset: u64, is_array: bool) -> ValueRep {
     let ty_bits = ((ty as u64) & 0xFF) << 48;
     let array_bit = if is_array { 1_u64 << 63 } else { 0 };
@@ -1093,10 +1161,12 @@ fn rep_heap_compressed(ty: Type, offset: u64) -> ValueRep {
     ValueRep(ty_bits | array_bit | compressed_bit | (offset & ((1 << 48) - 1)))
 }
 
-/// Minimum element count at which an integer array is compressed. Matches
-/// `CrateFile::MIN_COMPRESSED_ARRAY_SIZE` on the reader side — below this, the
-/// reader forces the uncompressed path regardless of the compressed bit.
-const MIN_COMPRESSED_ARRAY_SIZE: usize = 4;
+/// Minimum element count at which an integer array is compressed. Must match
+/// `CrateFile::MinCompressedArraySize` in pxr USD, which is 16: pxr's reader
+/// forces the uncompressed path below that count, ignoring the compressed bit,
+/// so a shorter array written compressed here comes back as garbage integers
+/// — silently, since the byte count still lines up.
+const MIN_COMPRESSED_ARRAY_SIZE: usize = 16;
 
 fn compute_jump(has_child: bool, has_sibling: bool, sibling_offset: i32) -> i32 {
     match (has_child, has_sibling) {
@@ -1133,4 +1203,64 @@ fn lz4_compress_single_chunk(input: &[u8]) -> Vec<u8> {
     out.push(0_u8);
     out.extend_from_slice(&lz4_flex::compress(input));
     out
+}
+
+#[cfg(test)]
+mod token_encoding_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    /// The `(type, is_array)` a writer method encodes into its [`ValueRep`].
+    fn encoded(write: impl FnOnce(&mut Packer<'_, Cursor<Vec<u8>>>) -> Result<ValueRep>) -> (Type, bool) {
+        let mut buf = Cursor::new(Vec::new());
+        let mut packer = Packer::new(&mut buf);
+        let rep = write(&mut packer).expect("write");
+        let ty = Type::from_repr(((rep.0 >> 48) & 0xFF) as u32).expect("known type");
+        (ty, rep.0 >> 63 == 1)
+    }
+
+    /// The two token encodings must stay distinct, and each keep its own type
+    /// tag. They write identical payloads, so the tag is the only thing
+    /// carrying the difference — and neither mistake is visible through this
+    /// crate's own reader, which accepts both. See [`Packer::write_token_vector`].
+    #[test]
+    fn the_two_token_encodings_do_not_collapse() {
+        let tokens = [tf::Token::from("xformOp:translate")];
+        assert_eq!(
+            encoded(|p| p.write_token_array(&tokens)),
+            (Type::Token, true),
+            "a `token[]` attribute value is a VtArray<TfToken>"
+        );
+        assert_eq!(
+            encoded(|p| p.write_token_vector(&tokens)),
+            (Type::TokenVector, false),
+            "a namespace-children / ordering field is a TfTokenVector"
+        );
+    }
+
+    /// Which fields take which encoding.
+    ///
+    /// `xformOpOrder` is the one worth naming: it *reads* like a children or
+    /// ordering field and is not one — it is an ordinary `token[]` attribute,
+    /// and giving it the vector form silently flattens every xformable in the
+    /// scene onto the origin under Pixar USD.
+    #[test]
+    fn only_the_namespace_fields_take_the_vector_form() {
+        for field in [
+            crate::sdf::ChildrenKey::PrimChildren.as_str(),
+            super::super::CRATE_PROPERTY_CHILDREN,
+            crate::sdf::ChildrenKey::VariantChildren.as_str(),
+            crate::sdf::ChildrenKey::VariantSetChildren.as_str(),
+            crate::sdf::FieldKey::PrimOrder.as_str(),
+            crate::sdf::FieldKey::PropertyOrder.as_str(),
+        ] {
+            assert!(is_token_vector_field(field), "`{field}` is a TfTokenVector");
+        }
+        for field in ["xformOpOrder", "apiSchemas", "subLayers", "myCustomTokens"] {
+            assert!(
+                !is_token_vector_field(field),
+                "`{field}` holds an authored value, not layer bookkeeping"
+            );
+        }
+    }
 }

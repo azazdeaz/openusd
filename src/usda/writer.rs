@@ -792,26 +792,28 @@ impl<W: Write> Emitter<'_, W> {
         Ok(())
     }
 
+    /// Writes a list op's items, always bracketed.
+    ///
+    /// `usda` lets a *single* item drop its brackets — `prepend references =
+    /// @a.usd@` — but only for the arc list ops. A token list op has no such
+    /// shorthand: Pixar USD's parser wants `None` or `[` after the `=`, and
+    /// `prepend apiSchemas = "MaterialBindingAPI"` fails the whole layer to
+    /// open. Brackets are accepted everywhere, so there is nothing to gain by
+    /// tracking which form each op allows.
     fn write_listop_items<T, F>(&mut self, items: &[T], fmt_item: &mut F) -> Result<()>
     where
         F: FnMut(&mut String, &T) -> Result<()>,
     {
-        if items.len() == 1 {
-            let mut buf = String::new();
-            fmt_item(&mut buf, &items[0])?;
-            self.out.write_all(buf.as_bytes())?;
-        } else {
-            self.out.write_all(b"[")?;
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    self.out.write_all(b", ")?;
-                }
-                let mut buf = String::new();
-                fmt_item(&mut buf, item)?;
-                self.out.write_all(buf.as_bytes())?;
+        self.out.write_all(b"[")?;
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                self.out.write_all(b", ")?;
             }
-            self.out.write_all(b"]")?;
+            let mut buf = String::new();
+            fmt_item(&mut buf, item)?;
+            self.out.write_all(buf.as_bytes())?;
         }
+        self.out.write_all(b"]")?;
         Ok(())
     }
 
@@ -1418,6 +1420,36 @@ fn is_relationship_structural_field(name: &str) -> bool {
 mod tests {
     use super::*;
     use crate::sdf::{path, Data};
+
+    /// A one-item list op still gets its brackets.
+    ///
+    /// `usda` lets the arc list ops drop them for a single item, but a token
+    /// list op has no such shorthand — `prepend apiSchemas = "X"` is a parse
+    /// error in Pixar USD ("Expected None or [") and fails the *whole layer*
+    /// to open, not just that field. Brackets are legal in every case, so the
+    /// writer always emits them. See [`TextWriter::write_listop_items`].
+    #[test]
+    fn a_single_item_list_op_is_still_bracketed() {
+        let mut data = Data::new();
+        let root = Path::abs_root();
+        let root_spec = data.create_spec(root.clone(), SpecType::PseudoRoot);
+        root_spec.add(ChildrenKey::PrimChildren, Value::TokenVec(vec!["Foo".into()]));
+
+        let foo = path("/Foo").unwrap();
+        let foo_spec = data.create_spec(foo, SpecType::Prim);
+        foo_spec.add(FieldKey::Specifier, Value::Specifier(Specifier::Def));
+        foo_spec.add(FieldKey::TypeName, Value::Token("Mesh".into()));
+        foo_spec.add(
+            FieldKey::ApiSchemas,
+            Value::TokenListOp(crate::sdf::ListOp::prepended(vec!["MaterialBindingAPI".into()])),
+        );
+
+        let text = TextWriter::write_to_string(&data as &dyn AbstractData).unwrap();
+        assert!(
+            text.contains(r#"prepend apiSchemas = ["MaterialBindingAPI"]"#),
+            "got:\n{text}"
+        );
+    }
 
     #[test]
     fn writes_empty_layer() {
